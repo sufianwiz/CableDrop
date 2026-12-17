@@ -1,3 +1,5 @@
+<img src="icon.png" alt="CableDrop icon" width="128">
+
 # CableDrop
 
 Copies files from another computer to this PC over an Ethernet cable. The other computer only needs a web browser.
