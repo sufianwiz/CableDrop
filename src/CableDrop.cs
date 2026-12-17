@@ -1,0 +1,791 @@
+// Cable Drop: receives files from another computer's web browser over an Ethernet cable.
+// Written for the C# 5 compiler that ships with Windows, so it builds with nothing installed.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("Cable Drop")]
+[assembly: AssemblyProduct("Cable Drop")]
+[assembly: AssemblyVersion("1.1.0.0")]
+// Opts in to modern .NET path handling, needed for paths over 260 characters.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
+class HttpError : Exception
+{
+    public readonly int Status;
+    public HttpError(int status, string message) : base(message) { Status = status; }
+}
+
+class Upload
+{
+    public string Part, Folder;
+    public string[] Segments;
+    public long Size, Received, Mtime;
+    public FileStream Stream;
+    public bool Closed;
+}
+
+class Session
+{
+    public string Folder; // created when the first file arrives
+    public readonly Dictionary<string, Upload> Active = new Dictionary<string, Upload>();
+    public readonly HashSet<string> Finished = new HashSet<string>();
+}
+
+class Connection
+{
+    public TcpClient Client;
+    public bool SignedIn;
+    public DateTime Deadline;
+    public void Allow(int seconds) { Deadline = DateTime.UtcNow.AddSeconds(seconds); }
+}
+
+class Server
+{
+    const int MaxChunk = 8 * 1024 * 1024;
+    const int MaxConnections = 32;
+    const int StrangerSeconds = 20, SenderSeconds = 120; // longest a single request may take to arrive
+    const string PartFolder = ".cabledrop-partial";
+
+    readonly object gate = new object();
+    readonly Dictionary<string, Session> sessions = new Dictionary<string, Session>();
+    readonly byte[] page;
+    TcpListener listener;
+    readonly List<Connection> open = new List<Connection>(); // oldest first
+    readonly System.Threading.Timer reaper;
+    int partNumber, wrongCodes;
+    DateTime lockedUntil = DateTime.MinValue;
+    string saveTo;
+
+    public string Code;
+    public int Port;
+    public long FilesDone, BytesDone;
+    public string CurrentFile = "", LastProblem = "";
+    public bool MarkFailed;
+    public DateTime LastActivity = DateTime.MinValue;
+
+    public Server(string saveTo, string code)
+    {
+        this.saveTo = saveTo;
+        Code = code ?? NewCode();
+        reaper = new System.Threading.Timer(delegate { CloseConnections(c => DateTime.UtcNow > c.Deadline); }, null, 1000, 1000);
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("page.html"))
+        using (var m = new MemoryStream()) { s.CopyTo(m); page = m.ToArray(); }
+    }
+
+    public string SaveTo
+    {
+        get { return saveTo; }
+        set { lock (gate) { saveTo = value; foreach (var s in sessions.Values) s.Folder = null; } }
+    }
+
+    public int ActiveCount { get { lock (gate) return sessions.Values.Sum(s => s.Active.Count); } }
+    public bool Connected { get { lock (gate) return sessions.Count > 0; } }
+
+    static byte[] RandomBytes(int n)
+    {
+        var b = new byte[n];
+        using (var r = new RNGCryptoServiceProvider()) r.GetBytes(b);
+        return b;
+    }
+    static string NewCode() { return (BitConverter.ToUInt32(RandomBytes(4), 0) % 1000000).ToString("D6"); }
+
+    // ---- listening
+
+    public void Start(IPAddress ip, int[] ports)
+    {
+        Stop();
+        Exception last = null;
+        foreach (int p in ports)
+        {
+            try
+            {
+                var l = new TcpListener(ip, p);
+                l.ExclusiveAddressUse = true;
+                l.Start();
+                listener = l;
+                Port = p;
+                new Thread(() => AcceptLoop(l)) { IsBackground = true }.Start();
+                return;
+            }
+            catch (SocketException e) { last = e; }
+        }
+        throw last;
+    }
+
+    public void Stop()
+    {
+        if (listener == null) return;
+        listener.Stop();
+        listener = null;
+        CloseConnections(c => true);
+    }
+
+    void CloseConnections(Func<Connection, bool> which)
+    {
+        List<Connection> doomed;
+        lock (open)
+        {
+            doomed = open.Where(which).ToList();
+            foreach (var c in doomed) open.Remove(c);
+        }
+        foreach (var c in doomed) c.Client.Close();
+    }
+
+    void AcceptLoop(TcpListener l)
+    {
+        while (true)
+        {
+            TcpClient c;
+            try { c = l.AcceptTcpClient(); }
+            catch (Exception) { if (l != listener) return; Thread.Sleep(200); continue; }
+            var conn = new Connection { Client = c };
+            conn.Allow(StrangerSeconds);
+            Connection evicted = null;
+            lock (open)
+            {
+                if (open.Count >= MaxConnections)
+                {
+                    // Full: drop whoever has waited longest without signing in, or else the newcomer.
+                    evicted = open.FirstOrDefault(o => !o.SignedIn) ?? conn;
+                    open.Remove(evicted);
+                }
+                if (evicted != conn) open.Add(conn);
+            }
+            if (evicted != null) evicted.Client.Close();
+            if (evicted == conn) continue;
+            new Thread(() =>
+            {
+                try { Serve(conn); }
+                catch (Exception) { } // the browser retries dropped connections
+                finally { c.Close(); lock (open) open.Remove(conn); }
+            }) { IsBackground = true }.Start();
+        }
+    }
+
+    // ---- HTTP
+
+    void Serve(Connection conn)
+    {
+        conn.Client.NoDelay = true;
+        var net = conn.Client.GetStream();
+        net.WriteTimeout = 60000;
+        var input = new BufferedStream(net, 65536);
+        while (HandleRequest(conn, input, net)) conn.Allow(conn.SignedIn ? SenderSeconds : StrangerSeconds);
+    }
+
+    static string ReadLine(Stream s, ref int budget)
+    {
+        var sb = new StringBuilder();
+        while (true)
+        {
+            int b = s.ReadByte();
+            if (b < 0) return null;
+            if (--budget < 0) throw new IOException("headers too large");
+            if (b == '\n') return sb.ToString().TrimEnd('\r');
+            sb.Append((char)b);
+        }
+    }
+
+    bool HandleRequest(Connection conn, Stream input, Stream output)
+    {
+        int budget = 131072;
+        string line = ReadLine(input, ref budget);
+        if (line == null) return false;
+        string[] first = line.Split(' ');
+        if (first.Length != 3) return false;
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        while (true)
+        {
+            line = ReadLine(input, ref budget);
+            if (line == null) return false;
+            if (line == "") break;
+            int colon = line.IndexOf(':');
+            if (colon > 0) headers[line.Substring(0, colon).Trim()] = line.Substring(colon + 1).Trim();
+        }
+
+        string[] target = first[1].Split(new[] { '?' }, 2);
+        string method = first[0], path = target[0];
+        bool bodyRead = false;
+        try
+        {
+            if (method == "GET")
+            {
+                if (path != "/") throw new HttpError(404, "Not found");
+                Reply(output, 200, "text/html; charset=utf-8", page, false);
+                return false;
+            }
+            if (method != "POST") throw new HttpError(405, "Not supported");
+
+            string text;
+            int length;
+            if (!headers.TryGetValue("Content-Length", out text) || !int.TryParse(text, out length) || length < 0)
+                throw new HttpError(411, "Missing length");
+
+            // Nothing is kept from anyone who has not signed in.
+            Session session = null;
+            if (path == "/login") { if (length > 64) throw new HttpError(413, "Too large"); }
+            else
+            {
+                string token;
+                headers.TryGetValue("X-Token", out token);
+                bool known;
+                lock (gate) known = token != null && sessions.TryGetValue(token, out session);
+                if (!known)
+                {
+                    // Read and drop the piece first: closing early looks like a lost cable to the
+                    // browser, so it would never learn that it must sign in again.
+                    var scrap = new byte[65536];
+                    for (int left = Math.Min(length, MaxChunk); left > 0; )
+                    {
+                        int r = input.Read(scrap, 0, Math.Min(left, scrap.Length));
+                        if (r <= 0) return false;
+                        left -= r;
+                    }
+                    throw new HttpError(401, "Not connected");
+                }
+                if (length > MaxChunk) throw new HttpError(413, "Too large");
+                conn.SignedIn = true;
+                conn.Allow(SenderSeconds);
+            }
+
+            string expect;
+            if (headers.TryGetValue("Expect", out expect))
+            {
+                var go = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                output.Write(go, 0, go.Length);
+            }
+            var body = new byte[length];
+            for (int got = 0; got < length; )
+            {
+                int r = input.Read(body, got, length - got);
+                if (r <= 0) return false;
+                got += r;
+            }
+            bodyRead = true;
+            conn.Deadline = DateTime.MaxValue; // saving to a slow disk is not the sender's fault
+
+            var query = ParseQuery(target.Length > 1 ? target[1] : "");
+            string answer;
+            if (path == "/login") answer = Login(Encoding.UTF8.GetString(body));
+            else if (path == "/put") answer = Put(session, query, body);
+            else if (path == "/cancel") answer = Cancel(session, query);
+            else throw new HttpError(404, "Not found");
+            Reply(output, 200, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(answer), true);
+            return true;
+        }
+        catch (HttpError e)
+        {
+            Reply(output, e.Status, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(e.Message), bodyRead);
+            return bodyRead;
+        }
+    }
+
+    static Dictionary<string, string> ParseQuery(string q)
+    {
+        var d = new Dictionary<string, string>();
+        foreach (var pair in q.Split('&'))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq > 0) d[pair.Substring(0, eq)] = Uri.UnescapeDataString(pair.Substring(eq + 1));
+        }
+        return d;
+    }
+
+    static void Reply(Stream output, int status, string type, byte[] body, bool keepAlive)
+    {
+        string head = "HTTP/1.1 " + status + (status == 200 ? " OK" : " Error") +
+            "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length +
+            "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: " +
+            (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
+        var all = Encoding.ASCII.GetBytes(head).Concat(body).ToArray();
+        output.Write(all, 0, all.Length);
+    }
+
+    // ---- actions
+
+    string Login(string code)
+    {
+        lock (gate)
+        {
+            if (DateTime.UtcNow < lockedUntil) throw new HttpError(429, "Too many wrong codes. Wait 30 seconds, then try the new code.");
+            if (code != Code)
+            {
+                if (++wrongCodes >= 5)
+                {
+                    wrongCodes = 0;
+                    Code = NewCode();
+                    lockedUntil = DateTime.UtcNow.AddSeconds(30);
+                }
+                throw new HttpError(403, "That code is not right. Check the code shown on the other PC.");
+            }
+            wrongCodes = 0;
+            string token = BitConverter.ToString(RandomBytes(16)).Replace("-", "");
+            sessions[token] = new Session();
+            return token;
+        }
+    }
+
+    static long Number(Dictionary<string, string> q, string key)
+    {
+        string s; long v;
+        if (!q.TryGetValue(key, out s) || !long.TryParse(s, out v) || v < 0) throw new HttpError(400, "Bad " + key);
+        return v;
+    }
+
+    string Put(Session session, Dictionary<string, string> q, byte[] body)
+    {
+        string id, path;
+        if (!q.TryGetValue("id", out id) || !q.TryGetValue("path", out path)) throw new HttpError(400, "Bad request");
+        long size = Number(q, "size"), offset = Number(q, "offset");
+        if (Number(q, "crc") != Crc32(body)) throw new HttpError(422, "was damaged on the way");
+
+        Upload u;
+        try
+        {
+            lock (gate)
+            {
+                if (session.Finished.Contains(id)) return "done"; // our earlier reply was lost
+                if (!session.Active.TryGetValue(id, out u))
+                {
+                    if (offset != 0) throw new HttpError(409, "was interrupted");
+                    u = Begin(session, path, size, q);
+                    session.Active[id] = u;
+                }
+            }
+            lock (u)
+            {
+                if (u.Closed) throw new HttpError(409, "was interrupted");
+                CurrentFile = u.Segments[u.Segments.Length - 1];
+                LastActivity = DateTime.UtcNow;
+                if (offset + body.Length == u.Received && body.Length > 0) return "ok"; // repeat of a saved piece
+                if (offset != u.Received || offset + body.Length > u.Size) throw new HttpError(409, "changed while it was being sent");
+                if (body.Length == 0 && u.Size > 0) throw new HttpError(400, "Empty piece");
+                u.Stream.Position = offset; // a failed write may have left a partial piece
+                u.Stream.Write(body, 0, body.Length);
+                u.Received += body.Length;
+                Interlocked.Add(ref BytesDone, body.Length);
+                if (u.Received < u.Size) return "ok";
+
+                u.Stream.Dispose();
+                u.Closed = true;
+                Finish(u);
+            }
+            lock (gate)
+            {
+                session.Active.Remove(id);
+                session.Finished.Add(id);
+            }
+            Interlocked.Increment(ref FilesDone);
+            RemoveEmptyPartFolder(u);
+            return "done";
+        }
+        catch (IOException e)
+        {
+            if ((e.HResult & 0xFFFF) == 112) throw new HttpError(507, "did not fit: the receiving PC is out of disk space");
+            LastProblem = e.Message;
+            throw new HttpError(500, "could not be saved on the receiving PC");
+        }
+        catch (UnauthorizedAccessException e)
+        {
+            LastProblem = e.Message;
+            throw new HttpError(500, "could not be saved on the receiving PC");
+        }
+    }
+
+    Upload Begin(Session session, string path, long size, Dictionary<string, string> q)
+    {
+        var segments = SafeSegments(path);
+        try
+        {
+            if (new DriveInfo(Path.GetPathRoot(saveTo)).AvailableFreeSpace < size)
+                throw new HttpError(507, "did not fit: the receiving PC is out of disk space");
+        }
+        catch (ArgumentException) { } // network folder: no drive to ask
+
+        if (session.Folder == null)
+        {
+            string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd HH.mm.ss"));
+            string folder = name;
+            for (int i = 2; Directory.Exists(Long(folder)); i++) folder = name + " (" + i + ")";
+            Directory.CreateDirectory(Long(folder));
+            session.Folder = folder;
+        }
+        string parts = Path.Combine(session.Folder, PartFolder);
+        Directory.CreateDirectory(Long(parts));
+        var u = new Upload { Folder = session.Folder, Segments = segments, Size = size };
+        string m; long ms;
+        if (q.TryGetValue("mtime", out m) && long.TryParse(m, out ms)) u.Mtime = ms;
+        u.Part = Path.Combine(parts, (++partNumber) + ".part");
+        u.Stream = new FileStream(Long(u.Part), FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096);
+        return u;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+
+    // The same mark browsers put on downloads, so Windows and Office warn before opening the file.
+    static bool MarkAsForeign(string path)
+    {
+        using (var h = CreateFileW(Long(path) + ":Zone.Identifier", 0x40000000, 0, IntPtr.Zero, 2, 0, IntPtr.Zero))
+        {
+            if (h.IsInvalid) return false; // for example a FAT or network folder
+            var text = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+            using (var f = new FileStream(h, FileAccess.Write)) f.Write(text, 0, text.Length);
+            return true;
+        }
+    }
+
+    void Finish(Upload u)
+    {
+        if (!MarkAsForeign(u.Part)) MarkFailed = true;
+        if (u.Mtime > 0)
+            try { File.SetLastWriteTimeUtc(Long(u.Part), new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(u.Mtime)); }
+            catch (ArgumentException) { }
+        lock (gate)
+        {
+            string final = u.Segments.Aggregate(u.Folder, Path.Combine);
+            string dir = Path.GetDirectoryName(final), stem = Path.GetFileNameWithoutExtension(final), ext = Path.GetExtension(final);
+            Directory.CreateDirectory(Long(dir));
+            for (int i = 2; File.Exists(Long(final)) || Directory.Exists(Long(final)); i++)
+                final = Path.Combine(dir, stem + " (" + i + ")" + ext);
+            File.Move(Long(u.Part), Long(final));
+        }
+    }
+
+    string Cancel(Session session, Dictionary<string, string> q)
+    {
+        string id; Upload u;
+        if (!q.TryGetValue("id", out id)) throw new HttpError(400, "Bad request");
+        lock (gate)
+        {
+            if (!session.Active.TryGetValue(id, out u)) return "ok";
+            session.Active.Remove(id);
+        }
+        Discard(u);
+        return "ok";
+    }
+
+    void Discard(Upload u)
+    {
+        lock (u)
+        {
+            try { u.Closed = true; u.Stream.Dispose(); } catch (IOException) { }
+            try { File.Delete(Long(u.Part)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        RemoveEmptyPartFolder(u);
+    }
+
+    void RemoveEmptyPartFolder(Upload u)
+    {
+        lock (gate)
+        {
+            if (sessions.Values.Any(s => s.Active.Count > 0)) return;
+            try { Directory.Delete(Long(Path.GetDirectoryName(u.Part)), false); }
+            catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    public void DiscardUnfinished()
+    {
+        List<Upload> left;
+        lock (gate)
+        {
+            left = sessions.Values.SelectMany(s => s.Active.Values).ToList();
+            sessions.Clear();
+        }
+        foreach (var u in left) Discard(u);
+    }
+
+    // ---- names
+
+    static readonly Regex Reserved = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])\s*(\.|$)", RegexOptions.IgnoreCase);
+
+    // Invisible characters that can disguise a name, such as making "fdp.exe" read as "exe.pdf".
+    static bool Hidden(char c)
+    {
+        return c < 32 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x61C || c == 0x200B || c == 0x200E || c == 0x200F ||
+            (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF;
+    }
+
+    // Turns a path sent by the browser into names that can only land inside the save folder.
+    static string[] SafeSegments(string path)
+    {
+        var result = new List<string>();
+        foreach (var raw in path.Split('/', '\\'))
+        {
+            if (raw == "" || raw == ".") continue;
+            var sb = new StringBuilder();
+            foreach (char ch in raw) sb.Append(Hidden(ch) || "<>:\"|?*".IndexOf(ch) >= 0 ? '_' : ch);
+            string name = sb.ToString().TrimEnd(' ', '.');
+            if (name == "") name = "_";
+            if (Reserved.IsMatch(name)) name = "_" + name;
+            result.Add(name);
+        }
+        if (result.Count == 0) throw new HttpError(400, "has no name");
+        return result.ToArray();
+    }
+
+    static string Long(string path)
+    {
+        if (path.StartsWith(@"\\?\")) return path;
+        return path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
+    }
+
+    static readonly uint[] Table = MakeTable();
+    static uint[] MakeTable()
+    {
+        var t = new uint[256];
+        for (uint n = 0; n < 256; n++)
+        {
+            uint c = n;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
+            t[n] = c;
+        }
+        return t;
+    }
+    static uint Crc32(byte[] data)
+    {
+        uint r = 0xFFFFFFFF;
+        for (int i = 0; i < data.Length; i++) r = Table[(r ^ data[i]) & 255] ^ (r >> 8);
+        return r ^ 0xFFFFFFFF;
+    }
+}
+
+class Wired
+{
+    public string Name;
+    public IPAddress Address;
+    public bool HasGateway;
+    // With no router on the line Windows gives itself a 169.254 address. Office networks and VPNs do not look like that.
+    public bool IsDirect { get { var b = Address.GetAddressBytes(); return !HasGateway && b[0] == 169 && b[1] == 254; } }
+    public string Key { get { return ToString() + HasGateway; } }
+    public override string ToString() { return Name + "  (" + Address + ")"; }
+
+    static readonly Regex Virtual = new Regex("virtual|hyper-v|vmware|vpn|tap-|tunnel|wireguard|bluetooth|loopback|anyconnect|fortinet|globalprotect|pangp|zscaler", RegexOptions.IgnoreCase);
+
+    // Physical wired adapters that are plugged in. Wi-Fi is never used.
+    public static List<Wired> Find()
+    {
+        var found = new List<Wired>();
+        foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (n.OperationalStatus != OperationalStatus.Up) continue;
+            if (n.NetworkInterfaceType != NetworkInterfaceType.Ethernet && n.NetworkInterfaceType != NetworkInterfaceType.GigabitEthernet) continue;
+            if (Virtual.IsMatch(n.Description) || Virtual.IsMatch(n.Name)) continue;
+            var props = n.GetIPProperties();
+            foreach (var a in props.UnicastAddresses)
+                if (a.Address.AddressFamily == AddressFamily.InterNetwork)
+                    found.Add(new Wired
+                    {
+                        Name = n.Name,
+                        Address = a.Address,
+                        HasGateway = props.GatewayAddresses.Any(g => !g.Address.Equals(IPAddress.Any))
+                    });
+        }
+        return found;
+    }
+}
+
+class MainForm : Form
+{
+    readonly Server server;
+    readonly IPAddress fixedAddress; // only used for testing
+    readonly int[] ports;
+    readonly ComboBox adapters = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 440, AccessibleName = "Ethernet port" };
+    readonly TextBox address = Big(), code = Big();
+    readonly Label hint = Body(""), folder = Body(""), status = Body("");
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
+    readonly Button approve = new Button { Text = "Use this network anyway", AutoSize = true, Visible = false, Margin = new Padding(3, 0, 3, 14) };
+    string listeningOn = "", adapterKey, approvedKey;
+    long lastBytes;
+
+    static TextBox Big()
+    {
+        return new TextBox { ReadOnly = true, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 20f, FontStyle.Bold), Width = 440, BackColor = Color.White, ForeColor = Color.FromArgb(11, 100, 113), TabStop = false };
+    }
+    static Label Body(string s) { return new Label { Text = s, AutoSize = true, MaximumSize = new Size(440, 0), Margin = new Padding(3, 0, 3, 14) }; }
+    static Label Head(string s) { return new Label { Text = s, AutoSize = true, MaximumSize = new Size(440, 0), Font = new Font("Segoe UI", 9.75f, FontStyle.Bold), Margin = new Padding(3, 4, 3, 2) }; }
+
+    public MainForm(Server server, IPAddress fixedAddress, int[] ports)
+    {
+        this.server = server;
+        this.fixedAddress = fixedAddress;
+        this.ports = ports;
+        Text = "Cable Drop";
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico")) Icon = new Icon(s);
+        Font = new Font("Segoe UI", 9.75f);
+        BackColor = Color.White;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(490, 560);
+
+        var change = new Button { Text = "Change folder", AutoSize = true };
+        var open = new Button { Text = "Open folder", AutoSize = true };
+        change.Click += delegate
+        {
+            using (var d = new FolderBrowserDialog { SelectedPath = server.SaveTo, Description = "Save received files in:" })
+                if (d.ShowDialog(this) == DialogResult.OK) { server.SaveTo = d.SelectedPath; folder.Text = server.SaveTo; }
+        };
+        open.Click += delegate
+        {
+            try { Directory.CreateDirectory(server.SaveTo); Process.Start("explorer.exe", "\"" + server.SaveTo + "\""); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, "Cable Drop"); }
+        };
+        var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
+        buttons.Controls.Add(change);
+        buttons.Controls.Add(open);
+
+        var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(18, 14, 18, 14) };
+        stack.Controls.AddRange(new Control[] {
+            Head("Ethernet port"), adapters, hint, approve,
+            Head("1. On the other PC, open a web browser and go to"), address,
+            Head("2. Enter this code there"), code,
+            Head("Files are saved in"), folder, buttons,
+            Head("Status"), status });
+        Controls.Add(stack);
+
+        approve.Click += delegate
+        {
+            var w = adapters.SelectedItem as Wired;
+            if (w != null) approvedKey = w.Key;
+            Listen();
+        };
+        folder.Text = server.SaveTo;
+        timer.Tick += delegate { Tick(); };
+        adapters.SelectedIndexChanged += delegate { Listen(); };
+        Load += delegate { Tick(); timer.Start(); };
+        FormClosing += (s, e) =>
+        {
+            if (server.ActiveCount > 0 && e.CloseReason == CloseReason.UserClosing &&
+                MessageBox.Show(this, "A file is still being received. Close anyway?", "Cable Drop", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+            { e.Cancel = true; return; }
+            timer.Stop();
+            server.Stop();
+            server.DiscardUnfinished();
+        };
+    }
+
+    void Tick()
+    {
+        var list = fixedAddress != null
+            ? new List<Wired> { new Wired { Name = "Test", Address = fixedAddress } }
+            : Wired.Find();
+        string key = string.Join("|", list.Select(w => w.Key));
+        if (key != adapterKey)
+        {
+            string selected = adapters.SelectedItem == null ? "" : adapters.SelectedItem.ToString();
+            adapterKey = key;
+            if (!list.Any(w => w.Key == approvedKey)) approvedKey = null; // unplugging withdraws approval
+            adapters.Items.Clear();
+            adapters.Items.AddRange(list.ToArray());
+            adapters.Enabled = list.Count > 1;
+            int i = list.FindIndex(w => w.ToString() == selected);
+            if (i < 0) i = list.FindIndex(w => w.IsDirect);
+            if (list.Count > 0) adapters.SelectedIndex = Math.Max(i, 0);
+        }
+        Listen();
+
+        code.Text = server.Code.Substring(0, 3) + " " + server.Code.Substring(3);
+        long bytes = Interlocked.Read(ref server.BytesDone), files = Interlocked.Read(ref server.FilesDone);
+        bool receiving = (DateTime.UtcNow - server.LastActivity).TotalSeconds < 5;
+        string total = files.ToString("N0") + (files == 1 ? " file, " : " files, ") + Readable(bytes);
+        if (receiving)
+        {
+            status.Text = "Receiving " + server.CurrentFile + "\r\n" + total + " so far, " + Readable(Math.Max(0, bytes - lastBytes)) + "/s";
+            SetThreadExecutionState(1); // keep this PC awake while files arrive
+        }
+        else if (server.ActiveCount > 0) status.Text = "Waiting for the other PC. Check the cable.\r\n" + total + " so far";
+        else if (files > 0) status.Text = "Received " + total + ".\r\nThe other PC's page says when everything is finished.";
+        else status.Text = server.Connected ? "Connected. Choose files on the other PC." : "Waiting for the other PC to connect.";
+        if (server.MarkFailed) status.Text += "\r\nThis save folder can't store Windows' safety mark, so scan these files before opening them.";
+        if (server.LastProblem != "") status.Text += "\r\nLast problem: " + server.LastProblem;
+        lastBytes = bytes;
+    }
+
+    void Listen()
+    {
+        var w = adapters.SelectedItem as Wired;
+        bool allowed = w != null && (w.IsDirect || fixedAddress != null || w.Key == approvedKey);
+        if (!allowed && listeningOn != "") { server.Stop(); listeningOn = ""; }
+        approve.Visible = w != null && !allowed;
+        if (w != null && !allowed)
+        {
+            address.Text = "Off";
+            hint.Text = "This does not look like a direct cable. On a shared network, others could see the sign-in page and read files as they are sent. Continue only if you set this address yourself for a direct cable, or trust everyone on the network.";
+            return;
+        }
+        if (w == null)
+        {
+            address.Text = "Waiting for cable";
+            hint.Text = "Connect the Ethernet cable to both PCs. An address can take up to a minute to appear.";
+            return;
+        }
+        if (listeningOn == w.Address.ToString()) return;
+        try
+        {
+            server.Start(w.Address, ports);
+            listeningOn = w.Address.ToString();
+            address.Text = "http://" + listeningOn + (server.Port == 80 ? "" : ":" + server.Port);
+            hint.Text = !w.IsDirect && fixedAddress == null
+                ? "On, because you allowed this network. Transfers are not encrypted. Close Cable Drop when you are done."
+                : "If Windows asks about network access, choose Allow.";
+        }
+        catch (SocketException e)
+        {
+            listeningOn = "";
+            address.Text = "Not ready yet";
+            hint.Text = "Trying again: " + e.Message;
+        }
+    }
+
+    static string Readable(long b)
+    {
+        string[] u = { "bytes", "KB", "MB", "GB", "TB" };
+        double v = b; int i = 0;
+        while (v >= 1024 && i < 4) { v /= 1024; i++; }
+        return v.ToString(i == 0 ? "0" : "0.0") + " " + u[i];
+    }
+
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+}
+
+static class Program
+{
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        // Options for testing: --ip 127.0.0.1 --port 8099 --dir C:\somewhere --code 123456
+        var o = new Dictionary<string, string>();
+        for (int i = 0; i + 1 < args.Length; i += 2) o[args[i]] = args[i + 1];
+        string dir = o.ContainsKey("--dir") ? o["--dir"]
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Cable Drop");
+
+        SetProcessDPIAware();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        var server = new Server(Path.GetFullPath(dir), o.ContainsKey("--code") ? o["--code"] : null);
+        Application.Run(new MainForm(server,
+            o.ContainsKey("--ip") ? IPAddress.Parse(o["--ip"]) : null,
+            o.ContainsKey("--port") ? new[] { int.Parse(o["--port"]) } : new[] { 80, 8080, 8090 }));
+    }
+}

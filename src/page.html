@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cable Drop</title>
+<style>
+/* Kept to old CSS and ES5 script on purpose: this page must work in IE11. */
+body { margin: 0; background: #f3f5f6; color: #1d2b33; font: 16px/1.5 "Segoe UI", Arial, sans-serif; }
+main { display: block; max-width: 640px; margin: 48px auto; padding: 0 20px; }
+h1 { font-size: 26px; font-weight: 600; margin: 0 0 4px; }
+p { margin: 0 0 16px; }
+.muted { color: #53646e; }
+.panel { background: #fff; border: 1px solid #cfd7db; border-radius: 6px; padding: 24px; margin-top: 24px; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+#code { font: 28px Consolas, monospace; letter-spacing: 4px; width: 170px; padding: 6px 10px; border: 1px solid #7b8b94; border-radius: 4px; vertical-align: middle; }
+button { font: inherit; font-weight: 600; padding: 10px 18px; margin: 0 8px 8px 0; border-radius: 4px; border: 1px solid #0b6471; background: #0b6471; color: #fff; cursor: pointer; vertical-align: middle; }
+button.plain { background: #fff; color: #0b6471; }
+button:hover { background: #084c56; color: #fff; }
+button:focus, #code:focus { outline: 3px solid #e0a100; outline-offset: 1px; }
+#login button { margin: 0 0 0 8px; }
+#drop { border: 2px dashed #7b8b94; border-radius: 6px; padding: 32px 16px; text-align: center; }
+#drop.over { border-color: #0b6471; background: #e6f1f2; }
+#bar { height: 12px; background: #dde3e6; border-radius: 6px; overflow: hidden; margin: 8px 0; }
+#fill { height: 100%; width: 0; background: #0b6471; }
+#now { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bad { color: #a32014; }
+#fails { max-height: 220px; overflow: auto; padding-left: 20px; word-wrap: break-word; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Send files to the connected PC</h1>
+  <p class="muted">Files are copied. The originals on this computer are not changed.</p>
+
+  <form class="panel" id="login">
+    <label for="code">Enter the code shown on the other PC</label>
+    <input id="code" type="text" maxlength="12" autocomplete="off" inputmode="numeric"><button type="submit">Connect</button>
+    <p id="loginMsg" class="bad" role="alert" style="margin:12px 0 0"></p>
+  </form>
+
+  <div class="panel" id="send" hidden>
+    <div id="drop">
+      <p>Drag files or folders here, or</p>
+      <button type="button" id="pickFiles">Choose files</button>
+      <button type="button" id="pickFolder" class="plain">Choose a folder</button>
+    </div>
+    <input type="file" id="files" multiple hidden>
+    <input type="file" id="folder" webkitdirectory hidden>
+  </div>
+
+  <div class="panel" id="status" hidden>
+    <strong id="headline" role="status"></strong>
+    <div id="bar"><div id="fill"></div></div>
+    <div id="detail"></div>
+    <div id="now" class="muted"></div>
+    <div id="failBox" hidden>
+      <p class="bad" style="margin:16px 0 4px"><strong>These were not copied:</strong></p>
+      <ul id="fails"></ul>
+      <button type="button" id="retry" class="plain">Try these again</button>
+    </div>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var CHUNK = 8 * 1024 * 1024, MAX_NET_TRIES = 150;
+  function $(id) { return document.getElementById(id); }
+  if (!window.FileReader || !window.Blob || !Blob.prototype.slice || !window.Uint8Array) {
+    $('loginMsg').innerHTML = 'This browser is too old to send files. Try Edge, Chrome, Firefox or Internet Explorer 11.';
+    return;
+  }
+
+  var token = '', busy = false, scanning = 0, queue = [], pos = 0, seq = 0, failed = [];
+  var okFiles = 0, totalBytes = 0, doneBytes = 0, samples = [];
+  var run = Math.random().toString(36).slice(2) + new Date().getTime().toString(36);
+
+  var table = [];
+  for (var n = 0; n < 256; n++) {
+    var c = n;
+    for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  if (window.Int32Array) table = new Int32Array(table);
+  function crc32(bytes) {
+    var r = -1;
+    for (var i = 0, l = bytes.length; i < l; i++) r = table[(r ^ bytes[i]) & 255] ^ (r >>> 8);
+    return (r ^ -1) >>> 0;
+  }
+
+  function post(url, body, cb, progress) {
+    var x = new XMLHttpRequest();
+    x.open('POST', url, true);
+    x.timeout = 120000;
+    if (token) x.setRequestHeader('X-Token', token);
+    x.onreadystatechange = function () { if (x.readyState === 4) cb(x.status, x.responseText); };
+    if (progress && x.upload) x.upload.onprogress = function (e) { progress(e.loaded); };
+    x.send(body);
+  }
+
+  // ---- connect
+  $('login').onsubmit = function (e) {
+    e.preventDefault();
+    $('loginMsg').innerHTML = '';
+    token = '';
+    post('/login', $('code').value.replace(/\s/g, ''), function (status, text) {
+      if (status === 200) {
+        token = text;
+        $('login').hidden = true;
+        $('send').hidden = false;
+        if (pos < queue.length) start();
+      } else {
+        $('loginMsg').textContent = status ? text : 'Could not reach the other PC. Check the cable and that Cable Drop is open.';
+        $('code').select();
+      }
+    });
+  };
+  $('code').focus();
+
+  // ---- choosing files
+  function add(file, path) { queue.push({ file: file, path: path }); totalBytes += file.size; }
+  function fail(item, why) { item.why = why; failed.push(item); }
+  function picked() {
+    var list = this.files;
+    for (var i = 0; i < list.length; i++) add(list[i], list[i].webkitRelativePath || list[i].name);
+    this.value = '';
+    start();
+  }
+  $('files').onchange = picked;
+  $('folder').onchange = picked;
+  $('pickFiles').onclick = function () { $('files').click(); };
+  $('pickFolder').onclick = function () { $('folder').click(); };
+  if (!('webkitdirectory' in document.createElement('input'))) $('pickFolder').hidden = true;
+
+  function stop(e) { e.preventDefault(); }
+  document.ondragover = document.ondrop = stop;
+  var drop = $('drop');
+  drop.ondragover = function (e) { e.preventDefault(); drop.className = 'over'; };
+  drop.ondragleave = function () { drop.className = ''; };
+  drop.ondrop = function (e) {
+    e.preventDefault();
+    drop.className = '';
+    var items = e.dataTransfer.items, entries = [], i;
+    if (items && items.length && items[0].webkitGetAsEntry) {
+      for (i = 0; i < items.length; i++) { var en = items[i].webkitGetAsEntry(); if (en) entries.push(en); }
+    }
+    if (entries.length) { for (i = 0; i < entries.length; i++) walk(entries[i]); }
+    else {
+      var list = e.dataTransfer.files;
+      for (i = 0; i < list.length; i++) add(list[i], list[i].name);
+    }
+    start();
+  };
+  function walk(entry) {
+    var path = entry.fullPath.replace(/^\//, '');
+    scanning++;
+    function end() { scanning--; start(); }
+    function bad() { fail({ entry: entry, path: path }, 'could not be opened'); end(); }
+    if (entry.isFile) { entry.file(function (f) { add(f, path); end(); }, bad); return; }
+    var reader = entry.createReader();
+    (function more() { // the browser hands back a folder in batches
+      reader.readEntries(function (batch) {
+        if (!batch.length) { end(); return; }
+        for (var i = 0; i < batch.length; i++) walk(batch[i]);
+        more();
+      }, bad);
+    })();
+  }
+  $('retry').onclick = function () {
+    var again = failed;
+    failed = [];
+    for (var i = 0; i < again.length; i++) {
+      if (again[i].file) add(again[i].file, again[i].path); else walk(again[i].entry);
+    }
+    start();
+  };
+
+  // ---- sending, one file at a time
+  function start() {
+    $('status').hidden = false;
+    if (!busy && token) { busy = true; samples = []; next(); } else draw(0);
+  }
+  function next() {
+    if (pos >= queue.length) {
+      busy = false;
+      draw(0);
+      return;
+    }
+    var item = queue[pos];
+    sendFile(item, function (why) {
+      if (why === 'login') { // the program was restarted; resume after the new code
+        busy = false;
+        token = '';
+        $('login').hidden = false;
+        $('send').hidden = true;
+        $('code').value = '';
+        $('loginMsg').textContent = 'The connection was reset. Enter the new code to continue.';
+        draw(0);
+        return;
+      }
+      if (why) { fail(item, why); totalBytes -= item.file.size; }
+      else { okFiles++; doneBytes += item.file.size; }
+      queue[pos++] = null;
+      // Only a failure can call back without a network wait, so only that needs to yield.
+      if (why) setTimeout(next, 0); else next();
+    });
+  }
+
+  function load(file, off) {
+    var h = { off: off };
+    var r = new FileReader();
+    r.onload = function () { h.buf = r.result; h.crc = crc32(new Uint8Array(r.result)); finish(); };
+    r.onerror = function () { h.err = true; finish(); };
+    function finish() { h.ready = true; if (h.cb) h.cb(); }
+    r.readAsArrayBuffer(file.slice(off, Math.min(off + CHUNK, file.size)));
+    return h;
+  }
+
+  function sendFile(item, done) {
+    var file = item.file, size = file.size, id = run + (seq++), ahead = null, name;
+    var mtime = file.lastModified || (file.lastModifiedDate ? file.lastModifiedDate.getTime() : 0);
+    try { name = encodeURIComponent(item.path); } catch (e) { done('has an unusable name'); return; }
+
+    function giveUp(why) { post('/cancel?id=' + id, '', function () { done(why); }); }
+    function step(off) {
+      var part = ahead && ahead.off === off ? ahead : load(file, off);
+      ahead = off + CHUNK < size ? load(file, off + CHUNK) : null; // read ahead while sending
+      if (part.ready) ready(); else part.cb = ready;
+      function ready() {
+        if (part.err) { giveUp('could not be read (it may be open in another program)'); return; }
+        var tries = 0, crcTries = 0;
+        (function send() {
+          post('/put?id=' + id + '&path=' + name + '&size=' + size + '&mtime=' + mtime + '&offset=' + off + '&crc=' + part.crc,
+            part.buf, function (status, text) {
+              if (status === 200) {
+                var to = off + part.buf.byteLength;
+                if (to < size) step(to); else done(null);
+              } else if (status === 401) done('login');
+              else if (status === 422 && ++crcTries < 5) send();
+              else if (status === 0 && ++tries < MAX_NET_TRIES) {
+                $('headline').textContent = 'Connection lost. Trying again. Check the cable.';
+                setTimeout(send, 2000);
+              } else if (status === 0) done('lost connection');
+              else giveUp(text || 'error ' + status);
+            }, function (sent) { draw(off + Math.min(sent, part.buf.byteLength), item.path); });
+        })();
+      }
+    }
+    draw(0, item.path);
+    step(0);
+  }
+
+  // ---- display
+  function size(b) {
+    var u = ['bytes', 'KB', 'MB', 'GB', 'TB'], i = 0;
+    while (b >= 1024 && i < 4) { b /= 1024; i++; }
+    return (i ? b.toFixed(1) : b) + ' ' + u[i];
+  }
+  function time(s) {
+    if (s < 60) return 'less than a minute';
+    var m = Math.round(s / 60);
+    return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+  }
+  function files(n) { return n + (n === 1 ? ' file' : ' files'); }
+  var lastDraw = 0;
+  function draw(current, path) {
+    var now = new Date().getTime();
+    if (busy && now - lastDraw < 150) return;
+    lastDraw = now;
+    var sent = doneBytes + current, idle = !busy && !scanning && pos >= queue.length;
+    $('fill').style.width = (idle ? (okFiles ? 100 : 0) : totalBytes ? Math.min(100, sent / totalBytes * 100) : 0) + '%';
+    if (idle) {
+      $('headline').textContent = failed.length
+        ? 'Finished, but ' + files(failed.length) + ' could not be copied'
+        : 'Finished. ' + files(okFiles) + ' copied and checked.';
+      $('detail').textContent = files(okFiles) + ', ' + size(doneBytes) + ' copied';
+      $('now').textContent = '';
+    } else {
+      samples.push([now, sent]);
+      while (samples.length > 2 && now - samples[0][0] > 10000) samples.shift();
+      var dt = (now - samples[0][0]) / 1000, rate = dt > 1 ? (sent - samples[0][1]) / dt : 0;
+      $('headline').textContent = busy ? 'Sending file ' + (pos + 1) + ' of ' + queue.length : token ? 'Looking through folders' : 'Paused';
+      $('detail').textContent = size(sent) + ' of ' + size(totalBytes) +
+        (rate > 0 ? ', ' + size(rate) + '/s, ' + time((totalBytes - sent) / rate) + ' left' : '');
+      $('now').textContent = path || '';
+    }
+    var box = $('fails');
+    $('failBox').hidden = !(idle && failed.length);
+    if (idle) {
+      box.innerHTML = '';
+      for (var i = 0; i < failed.length; i++) {
+        var li = document.createElement('li');
+        li.textContent = failed[i].path + ': ' + failed[i].why;
+        box.appendChild(li);
+      }
+    }
+  }
+  window.onbeforeunload = function () { if (busy || scanning) return 'Files are still being sent.'; };
+})();
+</script>
+</body>
+</html>
