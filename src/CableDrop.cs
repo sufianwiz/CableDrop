@@ -1,4 +1,4 @@
-// Cable Drop: receives files from another computer's web browser over an Ethernet cable.
+// CableDrop: receives files from another computer's web browser over an Ethernet cable.
 // Written for the C# 5 compiler that ships with Windows, so it builds with nothing installed.
 using System;
 using System.Collections.Generic;
@@ -17,8 +17,8 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("Cable Drop")]
-[assembly: AssemblyProduct("Cable Drop")]
+[assembly: AssemblyTitle("CableDrop")]
+[assembly: AssemblyProduct("CableDrop")]
 [assembly: AssemblyVersion("1.1.0.0")]
 // Opts in to modern .NET path handling, needed for paths over 260 characters.
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
@@ -626,7 +626,7 @@ class MainForm : Form
         this.server = server;
         this.fixedAddress = fixedAddress;
         this.ports = ports;
-        Text = "Cable Drop";
+        Text = "CableDrop";
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico")) Icon = new Icon(s);
         Font = new Font("Segoe UI", 9.75f);
         BackColor = Color.White;
@@ -647,7 +647,7 @@ class MainForm : Form
         open.Click += delegate
         {
             try { Directory.CreateDirectory(server.SaveTo); Process.Start("explorer.exe", "\"" + server.SaveTo + "\""); }
-            catch (Exception e) { MessageBox.Show(this, e.Message, "Cable Drop"); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, "CableDrop"); }
         };
         var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
         buttons.Controls.Add(change);
@@ -675,7 +675,7 @@ class MainForm : Form
         FormClosing += (s, e) =>
         {
             if (server.ActiveCount > 0 && e.CloseReason == CloseReason.UserClosing &&
-                MessageBox.Show(this, "A file is still being received. Close anyway?", "Cable Drop", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                MessageBox.Show(this, "A file is still being received. Close anyway?", "CableDrop", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
             { e.Cancel = true; return; }
             timer.Stop();
             server.Stop();
@@ -745,7 +745,7 @@ class MainForm : Form
             listeningOn = w.Address.ToString();
             address.Text = "http://" + listeningOn + (server.Port == 80 ? "" : ":" + server.Port);
             hint.Text = !w.IsDirect && fixedAddress == null
-                ? "On, because you allowed this network. Transfers are not encrypted. Close Cable Drop when you are done."
+                ? "On, because you allowed this network. Transfers are not encrypted. Close CableDrop when you are done."
                 : "If Windows asks about network access, choose Allow.";
         }
         catch (SocketException e)
@@ -778,7 +778,7 @@ static class Program
         var o = new Dictionary<string, string>();
         for (int i = 0; i + 1 < args.Length; i += 2) o[args[i]] = args[i + 1];
         string dir = o.ContainsKey("--dir") ? o["--dir"]
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Cable Drop");
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "CableDrop");
 
         SetProcessDPIAware();
         Application.EnableVisualStyles();

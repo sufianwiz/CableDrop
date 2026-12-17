@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cable Drop</title>
+<title>CableDrop</title>
 <style>
 /* Kept to old CSS and ES5 script on purpose: this page must work in IE11. */
 body { margin: 0; background: #f3f5f6; color: #1d2b33; font: 16px/1.5 "Segoe UI", Arial, sans-serif; }
@@ -112,7 +112,7 @@ button:focus, #code:focus { outline: 3px solid #e0a100; outline-offset: 1px; }
         $('send').hidden = false;
         if (pos < queue.length) start();
       } else {
-        $('loginMsg').textContent = status ? text : 'Could not reach the other PC. Check the cable and that Cable Drop is open.';
+        $('loginMsg').textContent = status ? text : 'Could not reach the other PC. Check the cable and that CableDrop is open.';
         $('code').select();
       }
     });
