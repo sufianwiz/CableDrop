@@ -1,5 +1,7 @@
 <img src="icon.png" alt="CableDrop icon" width="128">
 
+Note: CableDrop.exe has not been rebuilt to reflect changes to folder naming format in the source code. This will be updated as soon as possible.
+
 # CableDrop
 
 Copies files from another computer to this PC over an Ethernet cable. The other computer only needs a web browser.
