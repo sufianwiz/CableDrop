@@ -419,7 +419,7 @@ class Server
 
         if (session.Folder == null)
         {
-            string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd HH.mm.ss"));
+            string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
             string folder = name;
             for (int i = 2; Directory.Exists(Long(folder)); i++) folder = name + " (" + i + ")";
             Directory.CreateDirectory(Long(folder));
