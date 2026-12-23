@@ -641,8 +641,10 @@ class MainForm : Form
         var open = new Button { Text = "Open folder", AutoSize = true };
         change.Click += delegate
         {
-            using (var d = new FolderBrowserDialog { SelectedPath = server.SaveTo, Description = "Save received files in:" })
-                if (d.ShowDialog(this) == DialogResult.OK) { server.SaveTo = d.SelectedPath; folder.Text = server.SaveTo; }
+            string chosen;
+            try { chosen = FolderPicker.Show(Handle, "Save received files in", server.SaveTo); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, "CableDrop"); return; }
+            if (chosen != null) { server.SaveTo = chosen; folder.Text = server.SaveTo; }
         };
         open.Click += delegate
         {
