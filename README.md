@@ -14,6 +14,16 @@ Copies files from another computer to this PC over an Ethernet cable. The other 
 
 Files are saved in `Downloads\CableDrop`, in a new folder for each connection named like `Transfer yyyy-MM-dd_HH-mm-ss`.
 
+## Checking received files
+
+Every piece of a file is checked as it arrives, and a damaged piece is sent again. Once a whole file is saved, CableDrop reads it back from the disk and compares its SHA-256 with what was sent. The **Received files** list on the receiving PC shows each file's name, size and result:
+
+- **Verified:** the saved file matches what was sent.
+- **Failed:** the saved file is different. Send it again.
+- **Not checked:** the file was moved, deleted or locked before it could be read back.
+
+Hover over a file to see the details. Large files take a moment to check after they arrive.
+
 ## First run: Windows Firewall
 
 Windows may ask whether to allow CableDrop. Choose **Allow** and tick **Public networks**, because Windows usually treats a direct cable as public. This needs admin approval.
