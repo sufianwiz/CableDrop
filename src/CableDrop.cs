@@ -1,6 +1,7 @@
 // CableDrop: receives files from another computer's web browser over an Ethernet cable.
 // Written for the C# 5 compiler that ships with Windows, so it builds with nothing installed.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -35,7 +36,17 @@ class Upload
     public string[] Segments;
     public long Size, Received, Mtime;
     public FileStream Stream;
+    public SHA256 Hash; // of every piece that passed its checksum, in order
     public bool Closed;
+}
+
+// A saved file, and whether reading it back from disk gave the same SHA-256 as what was sent.
+class ReceivedFile
+{
+    public string Name, Path;
+    public long Size;
+    public byte[] Expected;
+    public string Verdict = "Checking...", Detail = "Reading the saved file back to compare it with what was sent.";
 }
 
 class Session
@@ -77,6 +88,9 @@ class Server
     public bool MarkFailed;
     public DateTime LastActivity = DateTime.MinValue;
 
+    readonly List<ReceivedFile> received = new List<ReceivedFile>();
+    readonly BlockingCollection<ReceivedFile> toVerify = new BlockingCollection<ReceivedFile>();
+
     public Server(string saveTo, string code)
     {
         this.saveTo = saveTo;
@@ -84,6 +98,34 @@ class Server
         reaper = new System.Threading.Timer(delegate { CloseConnections(c => DateTime.UtcNow > c.Deadline); }, null, 1000, 1000);
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("page.html"))
         using (var m = new MemoryStream()) { s.CopyTo(m); page = m.ToArray(); }
+        // One file at a time, so checking never competes with itself for the disk.
+        new Thread(() => { foreach (var r in toVerify.GetConsumingEnumerable()) Verify(r); }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+    }
+
+    // Copies, so the window can read them while files are still arriving.
+    public ReceivedFile[] Received()
+    {
+        lock (received) return received.Select(r => new ReceivedFile { Name = r.Name, Size = r.Size, Verdict = r.Verdict, Detail = r.Detail }).ToArray();
+    }
+
+    void Verify(ReceivedFile r)
+    {
+        string verdict, detail;
+        try
+        {
+            using (var f = new FileStream(Long(r.Path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
+            using (var h = new SHA256CryptoServiceProvider())
+            {
+                if (f.Length != r.Size) { verdict = "Failed"; detail = "The saved file is " + f.Length.ToString("N0") + " bytes, but " + r.Size.ToString("N0") + " were sent. Send it again."; }
+                else if (!h.ComputeHash(f).SequenceEqual(r.Expected)) { verdict = "Failed"; detail = "The saved file does not match what was sent. Send it again."; }
+                else { verdict = "Verified"; detail = "The saved file matches what was sent (SHA-256)."; }
+            }
+        }
+        catch (FileNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
+        catch (DirectoryNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
+        catch (IOException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
+        catch (UnauthorizedAccessException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
+        lock (received) { r.Verdict = verdict; r.Detail = detail; }
     }
 
     public string SaveTo
@@ -377,13 +419,21 @@ class Server
                 if (body.Length == 0 && u.Size > 0) throw new HttpError(400, "Empty piece");
                 u.Stream.Position = offset; // a failed write may have left a partial piece
                 u.Stream.Write(body, 0, body.Length);
+                u.Hash.TransformBlock(body, 0, body.Length, null, 0);
                 u.Received += body.Length;
                 Interlocked.Add(ref BytesDone, body.Length);
                 if (u.Received < u.Size) return "ok";
 
+                u.Stream.Flush(true); // onto the disk itself, not just Windows' memory, before it is read back
                 u.Stream.Dispose();
                 u.Closed = true;
-                Finish(u);
+                u.Hash.TransformFinalBlock(new byte[0], 0, 0);
+                var r = new ReceivedFile { Size = u.Size, Expected = u.Hash.Hash };
+                u.Hash.Dispose();
+                r.Path = Finish(u);
+                r.Name = r.Path.Substring(u.Folder.Length).TrimStart('\\');
+                lock (received) received.Add(r);
+                toVerify.Add(r);
             }
             lock (gate)
             {
@@ -427,7 +477,7 @@ class Server
         }
         string parts = Path.Combine(session.Folder, PartFolder);
         Directory.CreateDirectory(Long(parts));
-        var u = new Upload { Folder = session.Folder, Segments = segments, Size = size };
+        var u = new Upload { Folder = session.Folder, Segments = segments, Size = size, Hash = new SHA256CryptoServiceProvider() };
         string m; long ms;
         if (q.TryGetValue("mtime", out m) && long.TryParse(m, out ms)) u.Mtime = ms;
         u.Part = Path.Combine(parts, (++partNumber) + ".part");
@@ -450,7 +500,8 @@ class Server
         }
     }
 
-    void Finish(Upload u)
+    // Returns where the file ended up.
+    string Finish(Upload u)
     {
         if (!MarkAsForeign(u.Part)) MarkFailed = true;
         if (u.Mtime > 0)
@@ -464,6 +515,7 @@ class Server
             for (int i = 2; File.Exists(Long(final)) || Directory.Exists(Long(final)); i++)
                 final = Path.Combine(dir, stem + " (" + i + ")" + ext);
             File.Move(Long(u.Part), Long(final));
+            return final;
         }
     }
 
@@ -485,6 +537,7 @@ class Server
         lock (u)
         {
             try { u.Closed = true; u.Stream.Dispose(); } catch (IOException) { }
+            u.Hash.Dispose();
             try { File.Delete(Long(u.Part)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
         RemoveEmptyPartFolder(u);
@@ -513,7 +566,7 @@ class Server
 
     // ---- names
 
-    static readonly Regex Reserved = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])\s*(\.|$)", RegexOptions.IgnoreCase);
+    static readonly Regex Reserved = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9Â¹Â²Â³]|LPT[0-9Â¹Â²Â³])\s*(\.|$)", RegexOptions.IgnoreCase);
 
     // Invisible characters that can disguise a name, such as making "fdp.exe" read as "exe.pdf".
     static bool Hidden(char c)
@@ -611,6 +664,7 @@ class MainForm : Form
     readonly Label hint = Body(""), folder = Body(""), status = Body("");
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
     readonly Button approve = new Button { Text = "Use this network anyway", AutoSize = true, Visible = false, Margin = new Padding(3, 0, 3, 14) };
+    readonly ListView received = new ListView { View = View.Details, FullRowSelect = true, ShowItemToolTips = true, HeaderStyle = ColumnHeaderStyle.Nonclickable, Width = 440, Height = 150, Margin = new Padding(3, 0, 3, 14), AccessibleName = "Received files" };
     string listeningOn = "", adapterKey, approvedKey;
     long lastBytes;
 
@@ -635,7 +689,7 @@ class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(490, 560);
+        ClientSize = new Size(490, 660);
 
         var change = new Button { Text = "Change folder", AutoSize = true };
         var open = new Button { Text = "Open folder", AutoSize = true };
@@ -661,8 +715,12 @@ class MainForm : Form
             Head("1. On the other PC, open a web browser and go to"), address,
             Head("2. Enter this code there"), code,
             Head("Files are saved in"), folder, buttons,
-            Head("Status"), status });
+            Head("Status"), status,
+            Head("Received files"), received });
         Controls.Add(stack);
+        received.Columns.Add("Name");
+        received.Columns.Add("Size", -2, HorizontalAlignment.Right);
+        received.Columns.Add("Verified");
 
         approve.Click += delegate
         {
@@ -673,7 +731,16 @@ class MainForm : Form
         folder.Text = server.SaveTo;
         timer.Tick += delegate { Tick(); };
         adapters.SelectedIndexChanged += delegate { Listen(); };
-        Load += delegate { Tick(); timer.Start(); };
+        Load += delegate
+        {
+            // Sized here, after Windows has scaled the window for the screen.
+            int w = received.ClientSize.Width - SystemInformation.VerticalScrollBarWidth, side = w / 5;
+            received.Columns[0].Width = w - 2 * side;
+            received.Columns[1].Width = side;
+            received.Columns[2].Width = side;
+            Tick();
+            timer.Start();
+        };
         FormClosing += (s, e) =>
         {
             if (server.ActiveCount > 0 && e.CloseReason == CloseReason.UserClosing &&
@@ -717,9 +784,32 @@ class MainForm : Form
         else if (server.ActiveCount > 0) status.Text = "Waiting for the other PC. Check the cable.\r\n" + total + " so far";
         else if (files > 0) status.Text = "Received " + total + ".\r\nThe other PC's page says when everything is finished.";
         else status.Text = server.Connected ? "Connected. Choose files on the other PC." : "Waiting for the other PC to connect.";
+        int failed = ShowReceived();
+        if (failed > 0) status.Text += "\r\n" + failed + (failed == 1 ? " file" : " files") + " failed the check. Send " + (failed == 1 ? "it" : "them") + " again.";
         if (server.MarkFailed) status.Text += "\r\nThis save folder can't store Windows' safety mark, so scan these files before opening them.";
         if (server.LastProblem != "") status.Text += "\r\nLast problem: " + server.LastProblem;
         lastBytes = bytes;
+    }
+
+    // Adds new files to the list and updates checks that finished; returns how many failed.
+    int ShowReceived()
+    {
+        var all = server.Received();
+        for (int i = 0; i < all.Length; i++)
+        {
+            var r = all[i];
+            if (i >= received.Items.Count)
+            {
+                var added = received.Items.Add(new ListViewItem(new[] { r.Name, Readable(r.Size), "" }) { UseItemStyleForSubItems = false });
+                added.EnsureVisible();
+            }
+            var item = received.Items[i];
+            if (item.SubItems[2].Text == r.Verdict) continue;
+            item.SubItems[2].Text = r.Verdict;
+            item.SubItems[2].ForeColor = r.Verdict == "Verified" ? Color.FromArgb(16, 124, 16) : r.Verdict == "Failed" ? Color.FromArgb(196, 43, 28) : SystemColors.GrayText;
+            item.ToolTipText = r.Name + "\r\n" + r.Detail;
+        }
+        return all.Count(r => r.Verdict == "Failed");
     }
 
     void Listen()
