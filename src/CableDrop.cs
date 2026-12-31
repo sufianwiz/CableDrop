@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -43,10 +44,12 @@ class Upload
 // A saved file, and whether reading it back from disk gave the same SHA-256 as what was sent.
 class ReceivedFile
 {
-    public string Name, Path;
-    public long Size;
+    public string Name, Path, Folder;
+    public long Size, Mtime;
+    public DateTime ReceivedUtc;
     public byte[] Expected;
-    public string Verdict = "Checking...", Detail = "Reading the saved file back to compare it with what was sent.";
+    public const string Checking = "Checking...";
+    public string Verdict = Checking, Detail = "Reading the saved file back to compare it with what was sent.";
 }
 
 class Session
@@ -70,8 +73,11 @@ class Server
     const int MaxConnections = 32;
     const int StrangerSeconds = 20, SenderSeconds = 120; // longest a single request may take to arrive
     const string PartFolder = ".cabledrop-partial";
+    const string ManifestFile = "CableDrop-Manifest.csv";
+    const string ManifestHeader = "RelativePath,SizeBytes,SourceModifiedUtc,ReceivedUtc,VerifiedUtc,ExpectedSha256,ActualSha256,Verdict,Detail";
 
     readonly object gate = new object();
+    readonly object manifestGate = new object();
     readonly Dictionary<string, Session> sessions = new Dictionary<string, Session>();
     readonly byte[] page;
     TcpListener listener;
@@ -84,9 +90,21 @@ class Server
     public string Code;
     public int Port;
     public long FilesDone, BytesDone;
-    public string CurrentFile = "", LastProblem = "";
-    public bool MarkFailed;
-    public DateTime LastActivity = DateTime.MinValue;
+    public volatile string CurrentFile = "", LastProblem = "";
+    public volatile bool MarkFailed;
+
+    // Manifest rows that are not on disk yet: the transfer folder and the row. They wait here while the manifest can't be
+    // written, for example because it is open in Excel.
+    readonly List<KeyValuePair<string, string>> waitingRows = new List<KeyValuePair<string, string>>();
+    public volatile int RowsWaiting;
+    public volatile string RowsWaitingWhy = "";
+    bool ended;
+    long lastActivityTicks = DateTime.MinValue.Ticks;
+    public DateTime LastActivity
+    {
+        get { return new DateTime(Interlocked.Read(ref lastActivityTicks), DateTimeKind.Utc); }
+        set { Interlocked.Exchange(ref lastActivityTicks, value.Ticks); }
+    }
 
     readonly List<ReceivedFile> received = new List<ReceivedFile>();
     readonly BlockingCollection<ReceivedFile> toVerify = new BlockingCollection<ReceivedFile>();
@@ -99,7 +117,15 @@ class Server
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("page.html"))
         using (var m = new MemoryStream()) { s.CopyTo(m); page = m.ToArray(); }
         // One file at a time, so checking never competes with itself for the disk.
-        new Thread(() => { foreach (var r in toVerify.GetConsumingEnumerable()) Verify(r); }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+        new Thread(() =>
+        {
+            while (true)
+            {
+                ReceivedFile r;
+                if (toVerify.TryTake(out r, 2000)) Verify(r);
+                else if (RowsWaiting > 0) WriteManifests();
+            }
+        }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
     }
 
     // Copies, so the window can read them while files are still arriving.
@@ -108,30 +134,152 @@ class Server
         lock (received) return received.Select(r => new ReceivedFile { Name = r.Name, Size = r.Size, Verdict = r.Verdict, Detail = r.Detail }).ToArray();
     }
 
+    static string ToHex(byte[] bytes)
+    {
+        if (bytes == null) return "";
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+
+    static string CsvField(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) >= 0)
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        return value;
+    }
+
+    // The same on every PC. Finnish Windows, for one, would otherwise write 14.05.09.
+    static string IsoTime(DateTime utc) { return utc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture); }
+
+    static string FormatSourceMtime(long mtimeMs)
+    {
+        if (mtimeMs <= 0) return "";
+        try { return IsoTime(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(mtimeMs)); }
+        catch (ArgumentException) { return ""; }
+    }
+
+    void EnsureManifestHeader(string folder)
+    {
+        lock (manifestGate)
+        {
+            try { AddRows(Path.Combine(folder, ManifestFile), ""); }
+            catch (IOException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
+            catch (UnauthorizedAccessException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
+        }
+    }
+
+    // Adds rows to a manifest, all or none, and starts it with the header if it is new.
+    static void AddRows(string path, string rows)
+    {
+        using (var f = new FileStream(Long(path), FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read))
+        {
+            long end = f.Length;
+            // The mark at the start tells Excel that the file is UTF-8.
+            var bytes = new UTF8Encoding(false).GetBytes((end == 0 ? "\uFEFF" + ManifestHeader + "\r\n" : "") + rows);
+            try { f.Position = end; f.Write(bytes, 0, bytes.Length); f.Flush(); }
+            catch (IOException) { f.SetLength(end); throw; }
+        }
+    }
+
+    void QueueRow(ReceivedFile r, string actualHex, string verdict, string detail)
+    {
+        string row = string.Join(",", new[] {
+            CsvField(r.Name),
+            r.Size.ToString(CultureInfo.InvariantCulture),
+            FormatSourceMtime(r.Mtime),
+            IsoTime(r.ReceivedUtc),
+            IsoTime(DateTime.UtcNow),
+            ToHex(r.Expected),
+            actualHex,
+            CsvField(verdict),
+            CsvField(detail)
+        }) + "\r\n";
+        lock (manifestGate) { waitingRows.Add(new KeyValuePair<string, string>(r.Folder, row)); RowsWaiting = waitingRows.Count; }
+    }
+
+    // Writes the rows that are waiting. Those of a manifest that can't be written now stay for the next try.
+    void WriteManifests()
+    {
+        lock (manifestGate)
+        {
+            string why = "";
+            foreach (string folder in waitingRows.Select(w => w.Key).Distinct().ToList())
+            {
+                try
+                {
+                    AddRows(Path.Combine(folder, ManifestFile), string.Concat(waitingRows.Where(w => w.Key == folder).Select(w => w.Value)));
+                    waitingRows.RemoveAll(w => w.Key == folder);
+                }
+                catch (IOException e) { why = (e.HResult & 0xFFFF) == 32 ? "It is open in another program, such as Excel. Close it there." : e.Message; }
+                catch (UnauthorizedAccessException e) { why = e.Message; }
+            }
+            RowsWaiting = waitingRows.Count;
+            RowsWaitingWhy = why;
+        }
+    }
+
+    // Called when the window closes, so that nothing that arrived is missing from the record: files whose check has not
+    // finished are listed as not checked, and rows that still can't be added go into a second manifest.
+    public void FinishManifests()
+    {
+        lock (received)
+        {
+            foreach (var r in received.Where(r => r.Verdict == ReceivedFile.Checking))
+            {
+                r.Verdict = "Not checked";
+                r.Detail = "CableDrop was closed before this file was checked.";
+                QueueRow(r, "", r.Verdict, r.Detail);
+            }
+        }
+        WriteManifests();
+        lock (manifestGate)
+        {
+            foreach (var rows in waitingRows.GroupBy(w => w.Key))
+                for (int i = 2; i < 100; i++)
+                {
+                    string path = Path.Combine(rows.Key, Path.GetFileNameWithoutExtension(ManifestFile) + " (" + i + ").csv");
+                    if (File.Exists(Long(path))) continue;
+                    try { AddRows(path, string.Concat(rows.Select(w => w.Value))); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    break;
+                }
+        }
+    }
+
     void Verify(ReceivedFile r)
     {
+        string actualHex = "";
         string verdict, detail;
         try
         {
             using (var f = new FileStream(Long(r.Path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
             using (var h = new SHA256CryptoServiceProvider())
             {
-                if (f.Length != r.Size) { verdict = "Failed"; detail = "The saved file is " + f.Length.ToString("N0") + " bytes, but " + r.Size.ToString("N0") + " were sent. Send it again."; }
-                else if (!h.ComputeHash(f).SequenceEqual(r.Expected)) { verdict = "Failed"; detail = "The saved file does not match what was sent. Send it again."; }
-                else { verdict = "Verified"; detail = "The saved file matches what was sent (SHA-256)."; }
+                long actualLength = f.Length;
+                byte[] actual = h.ComputeHash(f);
+                actualHex = ToHex(actual);
+                if (actualLength != r.Size) { verdict = "Failed"; detail = "The saved file is " + actualLength.ToString("N0") + " bytes, but " + r.Size.ToString("N0") + " were sent. Send it again."; }
+                else if (!actual.SequenceEqual(r.Expected)) { verdict = "Failed"; detail = "The saved file does not match what was sent (expected SHA-256 " + ToHex(r.Expected) + ", got " + actualHex + "). Send it again."; }
+                else { verdict = "Verified"; detail = "The saved file matches what was sent (SHA-256: " + actualHex + ")."; }
             }
         }
         catch (FileNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
         catch (DirectoryNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
         catch (IOException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
         catch (UnauthorizedAccessException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
-        lock (received) { r.Verdict = verdict; r.Detail = detail; }
+        lock (received)
+        {
+            if (r.Verdict != ReceivedFile.Checking) return; // already recorded, because the window closed
+            r.Verdict = verdict;
+            r.Detail = detail;
+            QueueRow(r, actualHex, verdict, detail);
+        }
+        WriteManifests();
     }
 
     public string SaveTo
     {
-        get { return saveTo; }
-        set { lock (gate) { saveTo = value; foreach (var s in sessions.Values) s.Folder = null; } }
+        get { lock (gate) return saveTo; }
+        set { lock (gate) { saveTo = value; MarkFailed = false; foreach (var s in sessions.Values) s.Folder = null; } }
     }
 
     public int ActiveCount { get { lock (gate) return sessions.Values.Sum(s => s.Active.Count); } }
@@ -340,10 +488,15 @@ class Server
     static Dictionary<string, string> ParseQuery(string q)
     {
         var d = new Dictionary<string, string>();
+        if (string.IsNullOrEmpty(q)) return d;
         foreach (var pair in q.Split('&'))
         {
             int eq = pair.IndexOf('=');
-            if (eq > 0) d[pair.Substring(0, eq)] = Uri.UnescapeDataString(pair.Substring(eq + 1));
+            if (eq > 0)
+            {
+                try { d[pair.Substring(0, eq)] = Uri.UnescapeDataString(pair.Substring(eq + 1)); }
+                catch (UriFormatException) { throw new HttpError(400, "Bad request"); }
+            }
         }
         return d;
     }
@@ -354,8 +507,9 @@ class Server
             "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length +
             "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: " +
             (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
-        var all = Encoding.ASCII.GetBytes(head).Concat(body).ToArray();
-        output.Write(all, 0, all.Length);
+        var headBytes = Encoding.ASCII.GetBytes(head);
+        output.Write(headBytes, 0, headBytes.Length);
+        if (body.Length > 0) output.Write(body, 0, body.Length);
     }
 
     // ---- actions
@@ -399,15 +553,29 @@ class Server
         Upload u;
         try
         {
+            bool needBegin = false;
             lock (gate)
             {
                 if (session.Finished.Contains(id)) return "done"; // our earlier reply was lost
                 if (!session.Active.TryGetValue(id, out u))
                 {
                     if (offset != 0) throw new HttpError(409, "was interrupted");
-                    u = Begin(session, path, size, q);
-                    session.Active[id] = u;
+                    needBegin = true;
                 }
+            }
+            if (needBegin)
+            {
+                Upload created = Begin(session, path, size, q);
+                bool finished = false;
+                lock (gate)
+                {
+                    u = null;
+                    if (session.Finished.Contains(id)) finished = true;
+                    else if (!ended && !session.Active.TryGetValue(id, out u)) session.Active[id] = u = created;
+                }
+                if (u != created) Discard(created);
+                if (finished) return "done";
+                if (u == null) throw new HttpError(401, "Not connected"); // CableDrop is closing
             }
             lock (u)
             {
@@ -428,10 +596,10 @@ class Server
                 u.Stream.Dispose();
                 u.Closed = true;
                 u.Hash.TransformFinalBlock(new byte[0], 0, 0);
-                var r = new ReceivedFile { Size = u.Size, Expected = u.Hash.Hash };
+                var r = new ReceivedFile { Size = u.Size, Mtime = u.Mtime, Folder = u.Folder, ReceivedUtc = DateTime.UtcNow, Expected = u.Hash.Hash };
                 u.Hash.Dispose();
                 r.Path = Finish(u);
-                r.Name = r.Path.Substring(u.Folder.Length).TrimStart('\\');
+                r.Name = r.Path.Substring(u.Folder.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 lock (received) received.Add(r);
                 toVerify.Add(r);
             }
@@ -460,29 +628,42 @@ class Server
     Upload Begin(Session session, string path, long size, Dictionary<string, string> q)
     {
         var segments = SafeSegments(path);
+        string currentSaveTo = SaveTo;
         try
         {
-            if (new DriveInfo(Path.GetPathRoot(saveTo)).AvailableFreeSpace < size)
+            if (new DriveInfo(Path.GetPathRoot(currentSaveTo)).AvailableFreeSpace < size)
                 throw new HttpError(507, "did not fit: the receiving PC is out of disk space");
         }
         catch (ArgumentException) { } // network folder: no drive to ask
 
-        if (session.Folder == null)
+        string folder;
+        bool createdFolder = false;
+        lock (gate)
         {
-            string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
-            string folder = name;
-            for (int i = 2; Directory.Exists(Long(folder)); i++) folder = name + " (" + i + ")";
-            Directory.CreateDirectory(Long(folder));
-            session.Folder = folder;
+            if (session.Folder == null)
+            {
+                // Chosen and made in one step, so two PCs that start in the same second never share a folder and manifest.
+                string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture));
+                string candidate = name;
+                for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
+                Directory.CreateDirectory(Long(candidate));
+                session.Folder = candidate;
+                createdFolder = true;
+            }
+            folder = session.Folder;
         }
-        string parts = Path.Combine(session.Folder, PartFolder);
-        Directory.CreateDirectory(Long(parts));
-        var u = new Upload { Folder = session.Folder, Segments = segments, Size = size, Hash = new SHA256CryptoServiceProvider() };
+        if (createdFolder) EnsureManifestHeader(folder);
+        string parts = Path.Combine(folder, PartFolder);
+        var u = new Upload { Folder = folder, Segments = segments, Size = size, Hash = new SHA256CryptoServiceProvider() };
         string m; long ms;
         if (q.TryGetValue("mtime", out m) && long.TryParse(m, out ms)) u.Mtime = ms;
-        u.Part = Path.Combine(parts, (++partNumber) + ".part");
-        u.Stream = new FileStream(Long(u.Part), FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096);
-        return u;
+        u.Part = Path.Combine(parts, Interlocked.Increment(ref partNumber) + ".part");
+        for (int attempt = 1; ; attempt++)
+        {
+            Directory.CreateDirectory(Long(parts));
+            try { u.Stream = new FileStream(Long(u.Part), FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096); return u; }
+            catch (DirectoryNotFoundException) { if (attempt == 3) throw; } // another file just finished and took the empty folder with it
+        }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -547,7 +728,7 @@ class Server
     {
         lock (gate)
         {
-            if (sessions.Values.Any(s => s.Active.Count > 0)) return;
+            if (sessions.Values.Any(s => s.Active.Values.Any(a => a.Folder == u.Folder))) return; // still in use
             try { Directory.Delete(Long(Path.GetDirectoryName(u.Part)), false); }
             catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
@@ -560,13 +741,14 @@ class Server
         {
             left = sessions.Values.SelectMany(s => s.Active.Values).ToList();
             sessions.Clear();
+            ended = true;
         }
         foreach (var u in left) Discard(u);
     }
 
     // ---- names
 
-    static readonly Regex Reserved = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9Â¹Â²Â³]|LPT[0-9Â¹Â²Â³])\s*(\.|$)", RegexOptions.IgnoreCase);
+    static readonly Regex Reserved = new Regex("^(CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])\\s*(\\.|$)", RegexOptions.IgnoreCase);
 
     // Invisible characters that can disguise a name, such as making "fdp.exe" read as "exe.pdf".
     static bool Hidden(char c)
@@ -640,7 +822,9 @@ class Wired
             if (n.OperationalStatus != OperationalStatus.Up) continue;
             if (n.NetworkInterfaceType != NetworkInterfaceType.Ethernet && n.NetworkInterfaceType != NetworkInterfaceType.GigabitEthernet) continue;
             if (Virtual.IsMatch(n.Description) || Virtual.IsMatch(n.Name)) continue;
-            var props = n.GetIPProperties();
+            IPInterfaceProperties props;
+            try { props = n.GetIPProperties(); }
+            catch (NetworkInformationException) { continue; } // it just went away
             foreach (var a in props.UnicastAddresses)
                 if (a.Address.AddressFamily == AddressFamily.InterNetwork)
                     found.Add(new Wired
@@ -702,7 +886,7 @@ class MainForm : Form
         };
         open.Click += delegate
         {
-            try { Directory.CreateDirectory(server.SaveTo); Process.Start("explorer.exe", "\"" + server.SaveTo + "\""); }
+            try { Directory.CreateDirectory(server.SaveTo); Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + server.SaveTo + "\""); }
             catch (Exception e) { MessageBox.Show(this, e.Message, "CableDrop"); }
         };
         var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
@@ -749,14 +933,20 @@ class MainForm : Form
             timer.Stop();
             server.Stop();
             server.DiscardUnfinished();
+            server.FinishManifests();
         };
     }
 
     void Tick()
     {
-        var list = fixedAddress != null
-            ? new List<Wired> { new Wired { Name = "Test", Address = fixedAddress } }
-            : Wired.Find();
+        List<Wired> list;
+        try
+        {
+            list = fixedAddress != null
+                ? new List<Wired> { new Wired { Name = "Test", Address = fixedAddress } }
+                : Wired.Find();
+        }
+        catch (NetworkInformationException) { return; } // an adapter went away while being read; the next look is in a second
         string key = string.Join("|", list.Select(w => w.Key));
         if (key != adapterKey)
         {
@@ -787,6 +977,8 @@ class MainForm : Form
         int failed = ShowReceived();
         if (failed > 0) status.Text += "\r\n" + failed + (failed == 1 ? " file" : " files") + " failed the check. Send " + (failed == 1 ? "it" : "them") + " again.";
         if (server.MarkFailed) status.Text += "\r\nThis save folder can't store Windows' safety mark, so scan these files before opening them.";
+        int waiting = server.RowsWaiting;
+        if (waiting > 0 && server.RowsWaitingWhy != "") status.Text += "\r\n" + waiting + (waiting == 1 ? " file is" : " files are") + " not in CableDrop-Manifest.csv yet. " + server.RowsWaitingWhy;
         if (server.LastProblem != "") status.Text += "\r\nLast problem: " + server.LastProblem;
         lastBytes = bytes;
     }

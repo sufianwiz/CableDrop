@@ -274,7 +274,7 @@ button:focus, #code:focus { outline: 3px solid #e0a100; outline-offset: 1px; }
     if (idle) {
       $('headline').textContent = failed.length
         ? 'Finished, but ' + files(failed.length) + ' could not be copied'
-        : 'Finished. ' + files(okFiles) + ' copied and checked.';
+        : 'Finished. ' + files(okFiles) + ' sent. Check the receiving PC for SHA-256 status.';
       $('detail').textContent = files(okFiles) + ', ' + size(doneBytes) + ' copied';
       $('now').textContent = '';
     } else {

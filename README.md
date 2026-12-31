@@ -22,7 +22,11 @@ Every piece of a file is checked as it arrives, and a damaged piece is sent agai
 - **Failed:** the saved file is different. Send it again.
 - **Not checked:** the file was moved, deleted or locked before it could be read back.
 
-Hover over a file to see the details. Large files take a moment to check after they arrive.
+Hover over a file to see the details (including its SHA-256 checksum). Large files take a moment to check after they arrive.
+
+Each transfer folder also gets a `CableDrop-Manifest.csv` log recording every file's relative path, size in bytes, source modified timestamp (UTC), received and verified timestamps (UTC), expected and actual SHA-256 checksums, verdict, and detail. Use it as a record of what was transferred and whether it arrived intact. It is an ordinary file that anyone can edit, so on its own it is not a secure audit trail.
+
+If the manifest is open in Excel, new rows are added once you close it. If you close CableDrop first, they go into a second manifest next to it.
 
 ## First run: Windows Firewall
 
