@@ -147,7 +147,7 @@ class Server
             try
             {
                 if (!File.Exists(Long(manifestPath)))
-                    File.WriteAllText(Long(manifestPath), ManifestHeader + "\r\n", new UTF8Encoding(false));
+                    File.WriteAllText(Long(manifestPath), ManifestHeader + "\r\n", new UTF8Encoding(true)); // the mark tells Excel it is UTF-8
             }
             catch (IOException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
             catch (UnauthorizedAccessException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
@@ -175,7 +175,7 @@ class Server
             {
                 string longPath = Long(manifestPath);
                 if (!File.Exists(longPath))
-                    File.WriteAllText(longPath, ManifestHeader + "\r\n", new UTF8Encoding(false));
+                    File.WriteAllText(longPath, ManifestHeader + "\r\n", new UTF8Encoding(true)); // the mark tells Excel it is UTF-8
                 File.AppendAllText(longPath, line, new UTF8Encoding(false));
             }
             catch (IOException e) { LastProblem = "Could not update transfer manifest: " + e.Message; }
@@ -577,25 +577,21 @@ class Server
         catch (ArgumentException) { } // network folder: no drive to ask
 
         string folder;
-        lock (gate) folder = session.Folder;
         bool createdFolder = false;
-        if (folder == null)
+        lock (gate)
         {
-            string name = Path.Combine(currentSaveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
-            string candidate = name;
-            for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
-            lock (gate)
+            if (session.Folder == null)
             {
-                if (session.Folder == null)
-                {
-                    for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
-                    session.Folder = candidate;
-                    createdFolder = true;
-                }
-                folder = session.Folder;
+                // Chosen and made in one step, so two PCs that start in the same second never share a folder and manifest.
+                string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
+                string candidate = name;
+                for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
+                Directory.CreateDirectory(Long(candidate));
+                session.Folder = candidate;
+                createdFolder = true;
             }
+            folder = session.Folder;
         }
-        Directory.CreateDirectory(Long(folder));
         if (createdFolder) EnsureManifestHeader(folder);
         string parts = Path.Combine(folder, PartFolder);
         Directory.CreateDirectory(Long(parts));
@@ -669,7 +665,7 @@ class Server
     {
         lock (gate)
         {
-            if (sessions.Values.Any(s => s.Active.Count > 0)) return;
+            if (sessions.Values.Any(s => s.Active.Values.Any(a => a.Folder == u.Folder))) return; // still in use
             try { Directory.Delete(Long(Path.GetDirectoryName(u.Part)), false); }
             catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
@@ -762,7 +758,9 @@ class Wired
             if (n.OperationalStatus != OperationalStatus.Up) continue;
             if (n.NetworkInterfaceType != NetworkInterfaceType.Ethernet && n.NetworkInterfaceType != NetworkInterfaceType.GigabitEthernet) continue;
             if (Virtual.IsMatch(n.Description) || Virtual.IsMatch(n.Name)) continue;
-            var props = n.GetIPProperties();
+            IPInterfaceProperties props;
+            try { props = n.GetIPProperties(); }
+            catch (NetworkInformationException) { continue; } // it just went away
             foreach (var a in props.UnicastAddresses)
                 if (a.Address.AddressFamily == AddressFamily.InterNetwork)
                     found.Add(new Wired
@@ -824,7 +822,7 @@ class MainForm : Form
         };
         open.Click += delegate
         {
-            try { Directory.CreateDirectory(server.SaveTo); Process.Start("explorer.exe", "\"" + server.SaveTo + "\""); }
+            try { Directory.CreateDirectory(server.SaveTo); Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + server.SaveTo + "\""); }
             catch (Exception e) { MessageBox.Show(this, e.Message, "CableDrop"); }
         };
         var buttons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 0, 0, 14) };
@@ -876,9 +874,14 @@ class MainForm : Form
 
     void Tick()
     {
-        var list = fixedAddress != null
-            ? new List<Wired> { new Wired { Name = "Test", Address = fixedAddress } }
-            : Wired.Find();
+        List<Wired> list;
+        try
+        {
+            list = fixedAddress != null
+                ? new List<Wired> { new Wired { Name = "Test", Address = fixedAddress } }
+                : Wired.Find();
+        }
+        catch (NetworkInformationException) { return; } // an adapter went away while being read; the next look is in a second
         string key = string.Join("|", list.Select(w => w.Key));
         if (key != adapterKey)
         {
