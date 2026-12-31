@@ -43,8 +43,9 @@ class Upload
 // A saved file, and whether reading it back from disk gave the same SHA-256 as what was sent.
 class ReceivedFile
 {
-    public string Name, Path;
-    public long Size;
+    public string Name, Path, Folder;
+    public long Size, Mtime;
+    public DateTime ReceivedUtc;
     public byte[] Expected;
     public string Verdict = "Checking...", Detail = "Reading the saved file back to compare it with what was sent.";
 }
@@ -70,8 +71,11 @@ class Server
     const int MaxConnections = 32;
     const int StrangerSeconds = 20, SenderSeconds = 120; // longest a single request may take to arrive
     const string PartFolder = ".cabledrop-partial";
+    const string ManifestFile = "CableDrop-Manifest.csv";
+    const string ManifestHeader = "RelativePath,SizeBytes,SourceModifiedUtc,ReceivedUtc,VerifiedUtc,ExpectedSha256,ActualSha256,Verdict,Detail";
 
     readonly object gate = new object();
+    readonly object manifestGate = new object();
     readonly Dictionary<string, Session> sessions = new Dictionary<string, Session>();
     readonly byte[] page;
     TcpListener listener;
@@ -84,9 +88,14 @@ class Server
     public string Code;
     public int Port;
     public long FilesDone, BytesDone;
-    public string CurrentFile = "", LastProblem = "";
-    public bool MarkFailed;
-    public DateTime LastActivity = DateTime.MinValue;
+    public volatile string CurrentFile = "", LastProblem = "";
+    public volatile bool MarkFailed;
+    long lastActivityTicks = DateTime.MinValue.Ticks;
+    public DateTime LastActivity
+    {
+        get { return new DateTime(Interlocked.Read(ref lastActivityTicks), DateTimeKind.Utc); }
+        set { Interlocked.Exchange(ref lastActivityTicks, value.Ticks); }
+    }
 
     readonly List<ReceivedFile> received = new List<ReceivedFile>();
     readonly BlockingCollection<ReceivedFile> toVerify = new BlockingCollection<ReceivedFile>();
@@ -108,30 +117,103 @@ class Server
         lock (received) return received.Select(r => new ReceivedFile { Name = r.Name, Size = r.Size, Verdict = r.Verdict, Detail = r.Detail }).ToArray();
     }
 
+    static string ToHex(byte[] bytes)
+    {
+        if (bytes == null) return "";
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+
+    static string CsvField(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) >= 0)
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        return value;
+    }
+
+    static string FormatSourceMtime(long mtimeMs)
+    {
+        if (mtimeMs <= 0) return "";
+        try { return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(mtimeMs).ToString("yyyy-MM-ddTHH:mm:ss.fffZ"); }
+        catch (ArgumentException) { return ""; }
+    }
+
+    void EnsureManifestHeader(string folder)
+    {
+        if (string.IsNullOrEmpty(folder)) return;
+        string manifestPath = Path.Combine(folder, ManifestFile);
+        lock (manifestGate)
+        {
+            try
+            {
+                if (!File.Exists(Long(manifestPath)))
+                    File.WriteAllText(Long(manifestPath), ManifestHeader + "\r\n", new UTF8Encoding(false));
+            }
+            catch (IOException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
+            catch (UnauthorizedAccessException e) { LastProblem = "Could not create transfer manifest: " + e.Message; }
+        }
+    }
+
+    void AppendManifest(ReceivedFile r, string expectedHex, string actualHex, DateTime verifiedUtc, string verdict, string detail)
+    {
+        if (string.IsNullOrEmpty(r.Folder)) return;
+        string manifestPath = Path.Combine(r.Folder, ManifestFile);
+        string line = string.Join(",", new[] {
+            CsvField(r.Name),
+            r.Size.ToString(),
+            CsvField(FormatSourceMtime(r.Mtime)),
+            CsvField(r.ReceivedUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+            CsvField(verifiedUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+            CsvField(expectedHex),
+            CsvField(actualHex),
+            CsvField(verdict),
+            CsvField(detail)
+        }) + "\r\n";
+        lock (manifestGate)
+        {
+            try
+            {
+                string longPath = Long(manifestPath);
+                if (!File.Exists(longPath))
+                    File.WriteAllText(longPath, ManifestHeader + "\r\n", new UTF8Encoding(false));
+                File.AppendAllText(longPath, line, new UTF8Encoding(false));
+            }
+            catch (IOException e) { LastProblem = "Could not update transfer manifest: " + e.Message; }
+            catch (UnauthorizedAccessException e) { LastProblem = "Could not update transfer manifest: " + e.Message; }
+        }
+    }
+
     void Verify(ReceivedFile r)
     {
+        string expectedHex = ToHex(r.Expected);
+        string actualHex = "";
         string verdict, detail;
         try
         {
             using (var f = new FileStream(Long(r.Path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
             using (var h = new SHA256CryptoServiceProvider())
             {
-                if (f.Length != r.Size) { verdict = "Failed"; detail = "The saved file is " + f.Length.ToString("N0") + " bytes, but " + r.Size.ToString("N0") + " were sent. Send it again."; }
-                else if (!h.ComputeHash(f).SequenceEqual(r.Expected)) { verdict = "Failed"; detail = "The saved file does not match what was sent. Send it again."; }
-                else { verdict = "Verified"; detail = "The saved file matches what was sent (SHA-256)."; }
+                long actualLength = f.Length;
+                byte[] actual = h.ComputeHash(f);
+                actualHex = ToHex(actual);
+                if (actualLength != r.Size) { verdict = "Failed"; detail = "The saved file is " + actualLength.ToString("N0") + " bytes, but " + r.Size.ToString("N0") + " were sent. Send it again."; }
+                else if (!actual.SequenceEqual(r.Expected)) { verdict = "Failed"; detail = "The saved file does not match what was sent (expected SHA-256 " + expectedHex + ", got " + actualHex + "). Send it again."; }
+                else { verdict = "Verified"; detail = "The saved file matches what was sent (SHA-256: " + actualHex + ")."; }
             }
         }
         catch (FileNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
         catch (DirectoryNotFoundException) { verdict = "Not checked"; detail = "The file was moved or deleted before it could be checked."; }
         catch (IOException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
         catch (UnauthorizedAccessException e) { verdict = "Not checked"; detail = "Could not read the file back: " + e.Message; }
+        DateTime verifiedUtc = DateTime.UtcNow;
         lock (received) { r.Verdict = verdict; r.Detail = detail; }
+        AppendManifest(r, expectedHex, actualHex, verifiedUtc, verdict, detail);
     }
 
     public string SaveTo
     {
-        get { return saveTo; }
-        set { lock (gate) { saveTo = value; foreach (var s in sessions.Values) s.Folder = null; } }
+        get { lock (gate) return saveTo; }
+        set { lock (gate) { saveTo = value; MarkFailed = false; foreach (var s in sessions.Values) s.Folder = null; } }
     }
 
     public int ActiveCount { get { lock (gate) return sessions.Values.Sum(s => s.Active.Count); } }
@@ -340,10 +422,15 @@ class Server
     static Dictionary<string, string> ParseQuery(string q)
     {
         var d = new Dictionary<string, string>();
+        if (string.IsNullOrEmpty(q)) return d;
         foreach (var pair in q.Split('&'))
         {
             int eq = pair.IndexOf('=');
-            if (eq > 0) d[pair.Substring(0, eq)] = Uri.UnescapeDataString(pair.Substring(eq + 1));
+            if (eq > 0)
+            {
+                try { d[pair.Substring(0, eq)] = Uri.UnescapeDataString(pair.Substring(eq + 1)); }
+                catch (UriFormatException) { throw new HttpError(400, "Bad request"); }
+            }
         }
         return d;
     }
@@ -354,8 +441,9 @@ class Server
             "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length +
             "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: " +
             (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
-        var all = Encoding.ASCII.GetBytes(head).Concat(body).ToArray();
-        output.Write(all, 0, all.Length);
+        var headBytes = Encoding.ASCII.GetBytes(head);
+        output.Write(headBytes, 0, headBytes.Length);
+        if (body.Length > 0) output.Write(body, 0, body.Length);
     }
 
     // ---- actions
@@ -399,14 +487,34 @@ class Server
         Upload u;
         try
         {
+            bool needBegin = false;
             lock (gate)
             {
                 if (session.Finished.Contains(id)) return "done"; // our earlier reply was lost
                 if (!session.Active.TryGetValue(id, out u))
                 {
                     if (offset != 0) throw new HttpError(409, "was interrupted");
-                    u = Begin(session, path, size, q);
-                    session.Active[id] = u;
+                    needBegin = true;
+                }
+            }
+            if (needBegin)
+            {
+                Upload created = Begin(session, path, size, q);
+                bool duplicate = false;
+                lock (gate)
+                {
+                    if (session.Finished.Contains(id)) { duplicate = true; u = null; }
+                    else if (!session.Active.TryGetValue(id, out u))
+                    {
+                        u = created;
+                        session.Active[id] = u;
+                    }
+                    else duplicate = true;
+                }
+                if (duplicate)
+                {
+                    Discard(created);
+                    if (u == null) return "done";
                 }
             }
             lock (u)
@@ -428,10 +536,10 @@ class Server
                 u.Stream.Dispose();
                 u.Closed = true;
                 u.Hash.TransformFinalBlock(new byte[0], 0, 0);
-                var r = new ReceivedFile { Size = u.Size, Expected = u.Hash.Hash };
+                var r = new ReceivedFile { Size = u.Size, Mtime = u.Mtime, Folder = u.Folder, ReceivedUtc = DateTime.UtcNow, Expected = u.Hash.Hash };
                 u.Hash.Dispose();
                 r.Path = Finish(u);
-                r.Name = r.Path.Substring(u.Folder.Length).TrimStart('\\');
+                r.Name = r.Path.Substring(u.Folder.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 lock (received) received.Add(r);
                 toVerify.Add(r);
             }
@@ -460,27 +568,41 @@ class Server
     Upload Begin(Session session, string path, long size, Dictionary<string, string> q)
     {
         var segments = SafeSegments(path);
+        string currentSaveTo = SaveTo;
         try
         {
-            if (new DriveInfo(Path.GetPathRoot(saveTo)).AvailableFreeSpace < size)
+            if (new DriveInfo(Path.GetPathRoot(currentSaveTo)).AvailableFreeSpace < size)
                 throw new HttpError(507, "did not fit: the receiving PC is out of disk space");
         }
         catch (ArgumentException) { } // network folder: no drive to ask
 
-        if (session.Folder == null)
+        string folder;
+        lock (gate) folder = session.Folder;
+        bool createdFolder = false;
+        if (folder == null)
         {
-            string name = Path.Combine(saveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
-            string folder = name;
-            for (int i = 2; Directory.Exists(Long(folder)); i++) folder = name + " (" + i + ")";
-            Directory.CreateDirectory(Long(folder));
-            session.Folder = folder;
+            string name = Path.Combine(currentSaveTo, "Transfer " + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
+            string candidate = name;
+            for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
+            lock (gate)
+            {
+                if (session.Folder == null)
+                {
+                    for (int i = 2; Directory.Exists(Long(candidate)); i++) candidate = name + " (" + i + ")";
+                    session.Folder = candidate;
+                    createdFolder = true;
+                }
+                folder = session.Folder;
+            }
         }
-        string parts = Path.Combine(session.Folder, PartFolder);
+        Directory.CreateDirectory(Long(folder));
+        if (createdFolder) EnsureManifestHeader(folder);
+        string parts = Path.Combine(folder, PartFolder);
         Directory.CreateDirectory(Long(parts));
-        var u = new Upload { Folder = session.Folder, Segments = segments, Size = size, Hash = new SHA256CryptoServiceProvider() };
+        var u = new Upload { Folder = folder, Segments = segments, Size = size, Hash = new SHA256CryptoServiceProvider() };
         string m; long ms;
         if (q.TryGetValue("mtime", out m) && long.TryParse(m, out ms)) u.Mtime = ms;
-        u.Part = Path.Combine(parts, (++partNumber) + ".part");
+        u.Part = Path.Combine(parts, Interlocked.Increment(ref partNumber) + ".part");
         u.Stream = new FileStream(Long(u.Part), FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096);
         return u;
     }
@@ -566,7 +688,7 @@ class Server
 
     // ---- names
 
-    static readonly Regex Reserved = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9Â¹Â²Â³]|LPT[0-9Â¹Â²Â³])\s*(\.|$)", RegexOptions.IgnoreCase);
+    static readonly Regex Reserved = new Regex("^(CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])\\s*(\\.|$)", RegexOptions.IgnoreCase);
 
     // Invisible characters that can disguise a name, such as making "fdp.exe" read as "exe.pdf".
     static bool Hidden(char c)

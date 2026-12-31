@@ -22,7 +22,9 @@ Every piece of a file is checked as it arrives, and a damaged piece is sent agai
 - **Failed:** the saved file is different. Send it again.
 - **Not checked:** the file was moved, deleted or locked before it could be read back.
 
-Hover over a file to see the details. Large files take a moment to check after they arrive.
+Hover over a file to see the details (including its SHA-256 checksum). Large files take a moment to check after they arrive.
+
+Each transfer folder also gets a `CableDrop-Manifest.csv` log recording every file's relative path, size in bytes, source modified timestamp (UTC), received and verified timestamps (UTC), expected and actual SHA-256 checksums, verdict, and detail—useful for audit trails and qualification documentation.
 
 ## First run: Windows Firewall
 
